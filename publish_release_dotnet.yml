@@ -1,0 +1,295 @@
+# Luca-compatible C#/.NET CLI release workflow for github.com
+#
+# This workflow builds a macOS universal binary and a Linux binary for a .NET CLI tool,
+# packages them into a Swift artifact bundle, and publishes everything as GitHub Release assets.
+#
+# Usage:
+#   1. Copy this file into your repository at .github/workflows/publish_release_dotnet.yml
+#   2. Replace [TOOL_NAME] below with the desired output binary name
+#   3. Replace [DOTNET_VERSION] with the .NET SDK version to use (e.g. '9.0.x')
+#   4. Replace [PROJECT_PATH] with the path to your .csproj file (e.g. 'src/MyTool/MyTool.csproj')
+#   5. Update the workflow accordingly (e.g. remove the build-linux job if you only want to publish a macOS binary)
+#   6. Push a tag (e.g. git tag 1.0.0 && git push --tags) to trigger the workflow
+#
+# Requirements:
+#   - Your project must be a .NET 8+ console application
+#   - For smallest binaries, enable PublishAot in your .csproj:
+#       <PublishAot>true</PublishAot>
+#     Or use single-file publish (no AOT):
+#       <PublishSingleFile>true</PublishSingleFile>
+#       <SelfContained>true</SelfContained>
+#   - The repository must be hosted on github.com
+#
+# Note: This workflow uses Native AOT by default for self-contained, single-file binaries.
+#       If your project doesn't support AOT, replace '/p:PublishAot=true' with
+#       '/p:PublishSingleFile=true /p:SelfContained=true' in the build steps.
+
+name: Publish release
+
+on:
+  push:
+    tags:
+      - '*'
+
+env:
+  TOOL_NAME: '[TOOL_NAME]'
+  DOTNET_VERSION: '[DOTNET_VERSION]'
+  PROJECT_PATH: '[PROJECT_PATH]'
+
+jobs:
+  build-macos:
+    name: Build macOS universal binary
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Publish binary (arm64)
+        run: |
+          dotnet publish ${{ env.PROJECT_PATH }} \
+            -c Release \
+            -r osx-arm64 \
+            /p:PublishAot=true \
+            -o ./build/osx-arm64
+
+      - name: Publish binary (x86_64)
+        run: |
+          dotnet publish ${{ env.PROJECT_PATH }} \
+            -c Release \
+            -r osx-x64 \
+            /p:PublishAot=true \
+            -o ./build/osx-x64
+
+      - name: Create macOS universal binary
+        run: |
+          set -euo pipefail
+          mkdir -p ./macos
+          lipo -create \
+            -output ./macos/${{ env.TOOL_NAME }} \
+            ./build/osx-arm64/${{ env.TOOL_NAME }} \
+            ./build/osx-x64/${{ env.TOOL_NAME }}
+          chmod +x ./macos/${{ env.TOOL_NAME }}
+
+      - name: Zip binary
+        working-directory: ./macos
+        run: zip -r ${{ env.TOOL_NAME }}-macOS.zip ${{ env.TOOL_NAME }}
+
+      - name: Upload macOS universal binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macOS-universal-binary
+          path: ./macos/${{ env.TOOL_NAME }}-macOS.zip
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux binary
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Install system dependencies (for AOT)
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y clang zlib1g-dev
+
+      - name: Publish binary (x86_64)
+        run: |
+          dotnet publish ${{ env.PROJECT_PATH }} \
+            -c Release \
+            -r linux-x64 \
+            /p:PublishAot=true \
+            -o ./linux
+
+      - name: Zip binary
+        working-directory: ./linux
+        run: zip -r ${{ env.TOOL_NAME }}-Linux.zip ${{ env.TOOL_NAME }}
+
+      - name: Upload Linux binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Linux-binary
+          path: ./linux/${{ env.TOOL_NAME }}-Linux.zip
+          if-no-files-found: error
+
+  generate-artifactbundle:
+    name: Generate artifactbundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [build-macos, build-linux]
+    steps:
+      - name: Download macOS universal binary artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: macOS-universal-binary
+          path: artifacts
+
+      - name: Extract macOS universal binary
+        run: unzip artifacts/${{ env.TOOL_NAME }}-macOS.zip -d ./macos
+
+      - name: Download Linux binary artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Linux-binary
+          path: artifacts
+
+      - name: Extract Linux binary
+        run: unzip artifacts/${{ env.TOOL_NAME }}-Linux.zip -d ./linux
+
+      - name: Create artifactbundle
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="artifactbundle/${{ env.TOOL_NAME }}.artifactbundle"
+          TAG="${{ github.ref_name }}"
+
+          mkdir -p "$BUNDLE_DIR"
+
+          echo '{
+            "schemaVersion": "1.0",
+            "artifacts": {
+              "'"${{ env.TOOL_NAME }}"'": {
+                "version": "'"${TAG}"'",
+                "type": "executable",
+                "variants": [
+                  {
+                    "path": "'"${{ env.TOOL_NAME }}-${TAG}-macos/bin/${{ env.TOOL_NAME }}"'",
+                    "supportedTriples": ["x86_64-apple-macosx", "arm64-apple-macosx"]
+                  },
+                  {
+                    "path": "'"${{ env.TOOL_NAME }}-${TAG}-linux/bin/${{ env.TOOL_NAME }}"'",
+                    "supportedTriples": ["x86_64-unknown-linux-gnu"]
+                  }
+                ]
+              }
+            }
+          }' | jq . > "$BUNDLE_DIR/info.json"
+
+          MACOS_BIN_DIR="$BUNDLE_DIR/${{ env.TOOL_NAME }}-${TAG}-macos/bin"
+          mkdir -p "$MACOS_BIN_DIR"
+          mv ./macos/${{ env.TOOL_NAME }} "$MACOS_BIN_DIR/${{ env.TOOL_NAME }}"
+
+          LINUX_BIN_DIR="$BUNDLE_DIR/${{ env.TOOL_NAME }}-${TAG}-linux/bin"
+          mkdir -p "$LINUX_BIN_DIR"
+          mv ./linux/${{ env.TOOL_NAME }} "$LINUX_BIN_DIR/${{ env.TOOL_NAME }}"
+
+      - name: Zip artifactbundle
+        working-directory: artifactbundle
+        run: zip -r ${{ env.TOOL_NAME }}.artifactbundle.zip ${{ env.TOOL_NAME }}.artifactbundle
+
+      - name: Upload artifactbundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: artifactbundle
+          path: artifactbundle/${{ env.TOOL_NAME }}.artifactbundle.zip
+          if-no-files-found: error
+
+  create-release:
+    name: Create release w/ artifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [generate-artifactbundle]
+    permissions:
+      contents: write
+    steps:
+      - name: Download macOS universal binary artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: macOS-universal-binary
+          path: artifacts
+
+      - name: Download Linux binary artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Linux-binary
+          path: artifacts
+
+      - name: Download artifactbundle artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: artifactbundle
+          path: artifacts
+
+      - name: Create GitHub Release
+        id: create-release
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          API_URL="https://api.github.com/repos/${{ github.repository }}/releases"
+
+          EXISTING_ID=$(curl -sSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "$API_URL/tags/${TAG_NAME}" | jq -r '.id // empty')
+
+          if [ -n "$EXISTING_ID" ]; then
+            echo "Release already exists with id $EXISTING_ID"
+            echo "release_id=$EXISTING_ID" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          RELEASE_ID=$(curl -sSL \
+            -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "$API_URL" \
+            -d '{"tag_name":"'"${TAG_NAME}"'","generate_release_notes":true}' | jq -r '.id')
+
+          if [ -z "$RELEASE_ID" ] || [ "$RELEASE_ID" = "null" ]; then
+            echo "Failed to create release" >&2
+            exit 1
+          fi
+          echo "release_id=$RELEASE_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Upload macOS universal binary release asset
+        run: |
+          set -euo pipefail
+          FILE="artifacts/${{ env.TOOL_NAME }}-macOS.zip"
+          curl -sSL \
+            -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -H "Content-Type: application/octet-stream" \
+            "https://uploads.github.com/repos/${{ github.repository }}/releases/${{ steps.create-release.outputs.release_id }}/assets?name=${{ env.TOOL_NAME }}-macOS.zip" \
+            --data-binary @"$FILE"
+
+      - name: Upload Linux binary release asset
+        run: |
+          set -euo pipefail
+          FILE="artifacts/${{ env.TOOL_NAME }}-Linux.zip"
+          curl -sSL \
+            -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -H "Content-Type: application/octet-stream" \
+            "https://uploads.github.com/repos/${{ github.repository }}/releases/${{ steps.create-release.outputs.release_id }}/assets?name=${{ env.TOOL_NAME }}-Linux.zip" \
+            --data-binary @"$FILE"
+
+      - name: Upload artifactbundle release asset
+        run: |
+          set -euo pipefail
+          FILE="artifacts/${{ env.TOOL_NAME }}.artifactbundle.zip"
+          curl -sSL \
+            -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -H "Content-Type: application/octet-stream" \
+            "https://uploads.github.com/repos/${{ github.repository }}/releases/${{ steps.create-release.outputs.release_id }}/assets?name=${{ env.TOOL_NAME }}.artifactbundle.zip" \
+            --data-binary @"$FILE"

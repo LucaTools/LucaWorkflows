@@ -1,0 +1,280 @@
+# Luca-compatible Zig CLI release workflow for github.com
+#
+# This workflow builds a macOS universal binary and a Linux binary for a Zig CLI tool,
+# packages them into a Swift artifact bundle, and publishes everything as GitHub Release assets.
+#
+# Usage:
+#   1. Copy this file into your repository at .github/workflows/publish_release_zig.yml
+#   2. Replace [TOOL_NAME] below with the name of your Zig binary (the name in build.zig addExecutable)
+#   3. Replace [ZIG_VERSION] with the Zig version to use (e.g. '0.13.0' or 'master')
+#   4. Update the workflow accordingly (e.g. remove the build-linux job if you only want to publish a macOS binary)
+#   5. Push a tag (e.g. git tag 1.0.0 && git push --tags) to trigger the workflow
+#
+# Requirements:
+#   - Your repository must contain a build.zig with an executable target matching [TOOL_NAME]
+#   - The repository must be hosted on github.com
+#
+# Note: Zig has excellent cross-compilation support. Both macOS and Linux builds can be done
+#       from any platform. This workflow uses cross-compilation from ubuntu-latest for Linux
+#       and native compilation on macos-15 for macOS (to produce a proper universal binary).
+
+name: Publish release
+
+on:
+  push:
+    tags:
+      - '*'
+
+env:
+  TOOL_NAME: '[TOOL_NAME]'
+  ZIG_VERSION: '[ZIG_VERSION]'
+
+jobs:
+  build-macos:
+    name: Build macOS universal binary
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Zig
+        run: |
+          set -euo pipefail
+          curl -sSL "https://ziglang.org/download/${{ env.ZIG_VERSION }}/zig-macos-aarch64-${{ env.ZIG_VERSION }}.tar.xz" | tar -xJ
+          echo "$PWD/zig-macos-aarch64-${{ env.ZIG_VERSION }}" >> "$GITHUB_PATH"
+
+      - name: Build binary (arm64)
+        run: zig build -Doptimize=ReleaseSafe -Dtarget=aarch64-macos
+
+      - name: Build binary (x86_64)
+        run: zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-macos
+
+      - name: Create macOS universal binary
+        run: |
+          set -euo pipefail
+          mkdir -p ./macos
+          lipo -create \
+            -output ./macos/${{ env.TOOL_NAME }} \
+            zig-out/aarch64-macos/bin/${{ env.TOOL_NAME }} \
+            zig-out/x86_64-macos/bin/${{ env.TOOL_NAME }}
+          chmod +x ./macos/${{ env.TOOL_NAME }}
+          # If zig outputs to zig-out/bin/ instead, adjust the paths above:
+          #   zig-out/bin/${{ env.TOOL_NAME }}
+          # You may need to build with: zig build -Doptimize=ReleaseSafe -Dtarget=aarch64-macos -p zig-out/aarch64-macos
+
+      - name: Zip binary
+        working-directory: ./macos
+        run: zip -r ${{ env.TOOL_NAME }}-macOS.zip ${{ env.TOOL_NAME }}
+
+      - name: Upload macOS universal binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macOS-universal-binary
+          path: ./macos/${{ env.TOOL_NAME }}-macOS.zip
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux binary
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Zig
+        run: |
+          set -euo pipefail
+          curl -sSL "https://ziglang.org/download/${{ env.ZIG_VERSION }}/zig-linux-x86_64-${{ env.ZIG_VERSION }}.tar.xz" | tar -xJ
+          echo "$PWD/zig-linux-x86_64-${{ env.ZIG_VERSION }}" >> "$GITHUB_PATH"
+
+      - name: Build binary (x86_64)
+        run: zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux
+
+      - name: Move Linux binary
+        run: |
+          mkdir -p ./linux
+          mv zig-out/bin/${{ env.TOOL_NAME }} ./linux/${{ env.TOOL_NAME }}
+          # If zig outputs to a target-specific path, adjust accordingly:
+          #   mv zig-out/x86_64-linux/bin/${{ env.TOOL_NAME }} ./linux/${{ env.TOOL_NAME }}
+
+      - name: Zip binary
+        working-directory: ./linux
+        run: zip -r ${{ env.TOOL_NAME }}-Linux.zip ${{ env.TOOL_NAME }}
+
+      - name: Upload Linux binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Linux-binary
+          path: ./linux/${{ env.TOOL_NAME }}-Linux.zip
+          if-no-files-found: error
+
+  generate-artifactbundle:
+    name: Generate artifactbundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [build-macos, build-linux]
+    steps:
+      - name: Download macOS universal binary artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: macOS-universal-binary
+          path: artifacts
+
+      - name: Extract macOS universal binary
+        run: unzip artifacts/${{ env.TOOL_NAME }}-macOS.zip -d ./macos
+
+      - name: Download Linux binary artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Linux-binary
+          path: artifacts
+
+      - name: Extract Linux binary
+        run: unzip artifacts/${{ env.TOOL_NAME }}-Linux.zip -d ./linux
+
+      - name: Create artifactbundle
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="artifactbundle/${{ env.TOOL_NAME }}.artifactbundle"
+          TAG="${{ github.ref_name }}"
+
+          mkdir -p "$BUNDLE_DIR"
+
+          echo '{
+            "schemaVersion": "1.0",
+            "artifacts": {
+              "'"${{ env.TOOL_NAME }}"'": {
+                "version": "'"${TAG}"'",
+                "type": "executable",
+                "variants": [
+                  {
+                    "path": "'"${{ env.TOOL_NAME }}-${TAG}-macos/bin/${{ env.TOOL_NAME }}"'",
+                    "supportedTriples": ["x86_64-apple-macosx", "arm64-apple-macosx"]
+                  },
+                  {
+                    "path": "'"${{ env.TOOL_NAME }}-${TAG}-linux/bin/${{ env.TOOL_NAME }}"'",
+                    "supportedTriples": ["x86_64-unknown-linux-gnu"]
+                  }
+                ]
+              }
+            }
+          }' | jq . > "$BUNDLE_DIR/info.json"
+
+          MACOS_BIN_DIR="$BUNDLE_DIR/${{ env.TOOL_NAME }}-${TAG}-macos/bin"
+          mkdir -p "$MACOS_BIN_DIR"
+          mv ./macos/${{ env.TOOL_NAME }} "$MACOS_BIN_DIR/${{ env.TOOL_NAME }}"
+
+          LINUX_BIN_DIR="$BUNDLE_DIR/${{ env.TOOL_NAME }}-${TAG}-linux/bin"
+          mkdir -p "$LINUX_BIN_DIR"
+          mv ./linux/${{ env.TOOL_NAME }} "$LINUX_BIN_DIR/${{ env.TOOL_NAME }}"
+
+      - name: Zip artifactbundle
+        working-directory: artifactbundle
+        run: zip -r ${{ env.TOOL_NAME }}.artifactbundle.zip ${{ env.TOOL_NAME }}.artifactbundle
+
+      - name: Upload artifactbundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: artifactbundle
+          path: artifactbundle/${{ env.TOOL_NAME }}.artifactbundle.zip
+          if-no-files-found: error
+
+  create-release:
+    name: Create release w/ artifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [generate-artifactbundle]
+    permissions:
+      contents: write
+    steps:
+      - name: Download macOS universal binary artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: macOS-universal-binary
+          path: artifacts
+
+      - name: Download Linux binary artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Linux-binary
+          path: artifacts
+
+      - name: Download artifactbundle artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: artifactbundle
+          path: artifacts
+
+      - name: Create GitHub Release
+        id: create-release
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          API_URL="https://api.github.com/repos/${{ github.repository }}/releases"
+
+          EXISTING_ID=$(curl -sSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "$API_URL/tags/${TAG_NAME}" | jq -r '.id // empty')
+
+          if [ -n "$EXISTING_ID" ]; then
+            echo "Release already exists with id $EXISTING_ID"
+            echo "release_id=$EXISTING_ID" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          RELEASE_ID=$(curl -sSL \
+            -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "$API_URL" \
+            -d '{"tag_name":"'"${TAG_NAME}"'","generate_release_notes":true}' | jq -r '.id')
+
+          if [ -z "$RELEASE_ID" ] || [ "$RELEASE_ID" = "null" ]; then
+            echo "Failed to create release" >&2
+            exit 1
+          fi
+          echo "release_id=$RELEASE_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Upload macOS universal binary release asset
+        run: |
+          set -euo pipefail
+          FILE="artifacts/${{ env.TOOL_NAME }}-macOS.zip"
+          curl -sSL \
+            -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -H "Content-Type: application/octet-stream" \
+            "https://uploads.github.com/repos/${{ github.repository }}/releases/${{ steps.create-release.outputs.release_id }}/assets?name=${{ env.TOOL_NAME }}-macOS.zip" \
+            --data-binary @"$FILE"
+
+      - name: Upload Linux binary release asset
+        run: |
+          set -euo pipefail
+          FILE="artifacts/${{ env.TOOL_NAME }}-Linux.zip"
+          curl -sSL \
+            -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -H "Content-Type: application/octet-stream" \
+            "https://uploads.github.com/repos/${{ github.repository }}/releases/${{ steps.create-release.outputs.release_id }}/assets?name=${{ env.TOOL_NAME }}-Linux.zip" \
+            --data-binary @"$FILE"
+
+      - name: Upload artifactbundle release asset
+        run: |
+          set -euo pipefail
+          FILE="artifacts/${{ env.TOOL_NAME }}.artifactbundle.zip"
+          curl -sSL \
+            -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -H "Content-Type: application/octet-stream" \
+            "https://uploads.github.com/repos/${{ github.repository }}/releases/${{ steps.create-release.outputs.release_id }}/assets?name=${{ env.TOOL_NAME }}.artifactbundle.zip" \
+            --data-binary @"$FILE"
